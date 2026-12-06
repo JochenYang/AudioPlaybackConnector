@@ -24,20 +24,24 @@ static std::unordered_set<std::wstring> g_pendingConnections;
 // immediate reconnect can land on a half-released endpoint that reports
 // Opened but produces no audio - the "must connect twice" symptom.
 static std::unordered_map<std::wstring, std::chrono::steady_clock::time_point> g_lastDisconnectTime;
-static constexpr auto kInitialOpenDelay = std::chrono::milliseconds(500);
-static constexpr auto kReconnectOpenDelay = std::chrono::milliseconds(500);
-static constexpr auto kOpenedWaitTimeout = std::chrono::milliseconds(1500);
-// Minimum gap between a disconnect and the next connect on the SAME device.
-// Covers the manual disconnect -> manual reconnect path that previously had
-// no release window at all (only the auto-reconnect path was protected).
-static constexpr auto kPostDisconnectCooldown = std::chrono::milliseconds(3000);
-// Hard ceiling on a single OpenAsync call. Some Bluetooth stacks (notably
-// Realtek) can leave OpenAsync pending indefinitely on driver hiccups, which
-// would strand the device id in g_pendingConnections and silently dedupe
-// every subsequent user retry (the "click does nothing" lockup). The
-// watchdog cancels the op after this timeout so the outer catch can clean
-// up and surface a retryable error to the UI.
-static constexpr auto kOpenAsyncTimeout = std::chrono::seconds(5);
+// All five timing knobs below are no longer compile-time constants: they come
+// from tunables:: (Tunables.hpp) so one binary can cover a parameter sweep via
+// APBC_BLIND_DELAY_MS / APBC_COOLDOWN_MS / APBC_RECONNECT_DELAY_MS /
+// APBC_OPENED_TIMEOUT_MS / APBC_OPEN_TIMEOUT_MS. Defaults are unchanged.
+//
+// What a measured trace actually showed (do not trust the older 1.7-3.5 s
+// numbers that used to live in this comment): those came from attempts against
+// an endpoint that was ALREADY Opened, where OpenAsync returns in 0 ms and the
+// elapsed time is just the blind wait plus noise. A genuine cold connect from
+// Closed costs ~1.1 s total, of which ~500 ms is the blind open delay. But
+// measuring this needs state-before-StartAsync in the trace to tell the two
+// cases apart; see the note on that line.
+// Hard ceiling on a single OpenAsync call (tunables::OpenAsyncTimeout). Some
+// Bluetooth stacks (notably Realtek) can leave OpenAsync pending indefinitely
+// on driver hiccups, which would strand the device id in g_pendingConnections
+// and silently dedupe every subsequent user retry (the "click does nothing"
+// lockup). The watchdog cancels the op after this timeout so the outer catch
+// can clean up and surface a retryable error to the UI.
 // Flipped in WM_DESTROY before any cleanup begins. fire_and_forget coroutines
 // running on the WinRT thread-pool check this at their earliest resumption
 // point and bail out, preventing accesses to already-destroyed globals.
@@ -140,6 +144,16 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 
 	WM_TASKBAR_CREATED = RegisterWindowMessageW(L"TaskbarCreated");
 	LOG_LAST_ERROR_IF(WM_TASKBAR_CREATED == 0);
+
+	// Echo the effective timing knobs once per run so a captured trace always
+	// states the settings that produced it (see Tunables.hpp for the sweep).
+	trace::Write(L"-config-", L"Knobs", 0);
+	trace::Write(L"-config-", L"  blind-open-delay", tunables::BlindOpenDelay().count());
+	trace::Write(L"-config-", L"  post-disconnect-cooldown", tunables::PostDisconnectCooldown().count());
+	trace::Write(L"-config-", L"  reconnect-delay", tunables::ReconnectOpenDelay().count());
+	trace::Write(L"-config-", L"  opened-wait-timeout", tunables::OpenedWaitTimeout().count());
+	trace::Write(L"-config-", L"  open-async-timeout", tunables::OpenAsyncTimeout().count());
+	trace::Write(L"-config-", L"  firmware-flush-enabled", tunables::FirmwareFlushEnabled() ? 1 : 0);
 
 	PostMessageW(g_hWnd, WM_CONNECTDEVICE, 0, 0);
 
@@ -462,6 +476,9 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 	// "user disconnected mid-flight" (fresh stamp, skip error) apart from
 	// "attempt failed on its own" (no stamp or an older one, report error).
 	const auto attemptStart = std::chrono::steady_clock::now();
+	// Per-step timestamp for the trace below; moved forward after each stage.
+	auto stepStart = attemptStart;
+	trace::Stage(deviceId, L"attempt-start", attemptStart);
 	// Marshal UI operation to main thread via PostMessage (coroutine may run on WinRT thread-pool)
 	{
 		auto p = new UiStatusUpdate{ device, _(L"Connecting"), DevicePickerDisplayStatusOptions::ShowProgress | DevicePickerDisplayStatusOptions::ShowDisconnectButton };
@@ -519,9 +536,10 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 			{
 				auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
 					std::chrono::steady_clock::now() - it->second);
-				if (elapsed < kPostDisconnectCooldown)
+				const auto cooldown = tunables::PostDisconnectCooldown();
+				if (elapsed < cooldown)
 				{
-					remainingCooldown = kPostDisconnectCooldown - elapsed;
+					remainingCooldown = cooldown - elapsed;
 				}
 				else
 				{
@@ -533,17 +551,31 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 		{
 			co_await winrt::resume_after(remainingCooldown);
 		}
+		trace::Step(deviceId, L"cooldown-wait", stepStart);
+		stepStart = std::chrono::steady_clock::now();
 
 		// USB Bluetooth dongles cache A2DP endpoint state in their firmware.
 		// Creating a temp connection and immediately closing it before the
 		// real one prods the dongle to flush stale state from prior sessions
 		// so the subsequent OpenAsync lands on a fresh internal endpoint.
+		//
+		// Note on measurement: the flush itself costs only 2-4 ms, which is why
+		// it was originally dismissed as irrelevant. But its *side effect* lands
+		// on the OpenAsync that immediately follows - creating and closing a
+		// connection perturbs the A2DP endpoint this attempt is about to use.
+		// So it cannot be judged by its own duration alone; APBC_FLUSH=0 exists
+		// to measure whether it makes OpenAsync slower than it needs to be.
+		if (tunables::FirmwareFlushEnabled())
 		{
 			auto flushConn = AudioPlaybackConnection::TryCreateFromId(device.Id());
 			if (flushConn) flushConn.Close();
 		}
+		trace::Step(deviceId, L"firmware-flush", stepStart);
+		stepStart = std::chrono::steady_clock::now();
 
 		connection = AudioPlaybackConnection::TryCreateFromId(device.Id());
+		trace::Step(deviceId, L"create-connection", stepStart);
+		stepStart = std::chrono::steady_clock::now();
 		if (connection)
 		{
 			{
@@ -599,7 +631,7 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 				{
 					g_pendingConnections.erase(deviceId);
 					// Stamp the disconnect time so a follow-up connect on the
-					// same device waits out kPostDisconnectCooldown for the
+					// same device waits out tunables::PostDisconnectCooldown() for the
 					// A2DP route to fully release before reopening.
 					StampDisconnectTime(deviceId);
 					// Marshal UI operation to main thread via PostMessage (StateChanged may execute on arbitrary WinRT thread)
@@ -620,31 +652,55 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 
 			try
 			{
+				// Record the state the endpoint is in BEFORE StartAsync. A freshly
+				// created AudioPlaybackConnection can already be Opened when the OS
+				// (or a previous process) left the A2DP route live; OpenAsync then
+				// returns Success in ~0 ms and Opened is observed on the first poll.
+				// Without this line that case is indistinguishable from a genuine
+				// cold connect, which is exactly how one A/B sweep got misread.
+				trace::Write(deviceId, L"state-before-StartAsync", static_cast<long long>(connection.State()));
 				co_await connection.StartAsync();
-				co_await winrt::resume_after(kInitialOpenDelay);
+				trace::Step(deviceId, L"StartAsync", stepStart);
+				stepStart = std::chrono::steady_clock::now();
+				co_await winrt::resume_after(tunables::BlindOpenDelay());
+				trace::Step(deviceId, L"blind-open-delay", stepStart);
+				stepStart = std::chrono::steady_clock::now();
 				// Step 1-2-3 watchdog around OpenAsync to defeat driver hangs:
 				// 1. Capture the in-flight op so we can race it.
 				// 2. Spawn a fire-and-forget timer that cancels the op if it
-				//    hasn't completed within kOpenAsyncTimeout.
+				//    hasn't completed within tunables::OpenAsyncTimeout().
 				// 3. Awaiting a cancelled op throws hresult_canceled, which the
 				//    outer catch turns into a retryable error - critical for
 				//    breaking the "next click does nothing" lockup caused by a
 				//    coroutine stuck on a non-responsive Bluetooth stack.
 				auto openOp = connection.OpenAsync();
 				[](winrt::Windows::Foundation::IAsyncOperation<AudioPlaybackConnectionOpenResult> op) -> winrt::fire_and_forget {
-					co_await winrt::resume_after(kOpenAsyncTimeout);
+					co_await winrt::resume_after(tunables::OpenAsyncTimeout());
 					if (op.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
 					{
 						op.Cancel();
 					}
 				}(openOp);
 				auto result = co_await openOp;
+				trace::Step(deviceId, L"OpenAsync", stepStart);
+				stepStart = std::chrono::steady_clock::now();
+				trace::Write(deviceId, L"OpenAsync-status", static_cast<long long>(result.Status()));
 
 				switch (result.Status())
 				{
 				case AudioPlaybackConnectionOpenResultStatus::Success:
+				{
+					// Braces are required: `opened` is initialized after statements in
+					// this case, and the following case labels would otherwise jump
+					// across its initialization (C2360).
 					openRequested = true;
-					if (co_await WaitForConnectionStateAsync(connection, AudioPlaybackConnectionState::Opened, kOpenedWaitTimeout))
+					const bool opened = co_await WaitForConnectionStateAsync(connection, AudioPlaybackConnectionState::Opened, tunables::OpenedWaitTimeout());
+					trace::Step(deviceId, L"wait-for-Opened", stepStart);
+					trace::Write(deviceId, L"Opened-observed", opened ? 1 : 0);
+					// Cumulative cost of the whole successful attempt - compare
+					// against TOTAL-to-failure to see what the blind waits cost.
+					trace::Stage(deviceId, opened ? L"TOTAL-to-Connected" : L"TOTAL-to-no-Opened", attemptStart);
+					if (opened)
 					{
 						std::lock_guard lock(g_connMutex);
 						// The user may have disconnected this device while the open
@@ -682,6 +738,7 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 						errorMessage = _(L"The request timed out");
 					}
 					break;
+				}
 				case AudioPlaybackConnectionOpenResultStatus::RequestTimedOut:
 					errorMessage = _(L"The request timed out");
 					break;
@@ -695,19 +752,36 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 			}
 			catch (...)
 			{
-				// OpenAsync or StartAsync threw an exception - clean up the map entry before propagating
-				std::lock_guard lock(g_connMutex);
-				g_pendingConnections.erase(deviceId);
-				auto it = g_audioPlaybackConnections.find(deviceId);
-				if (it != g_audioPlaybackConnections.end())
+				// OpenAsync or StartAsync threw an exception - clean up the map entry before propagating.
+				//
+				// Close() is called with g_connMutex RELEASED. Some Bluetooth stacks fire
+				// StateChanged synchronously from inside Close(); that handler also takes
+				// g_connMutex, so closing while holding it self-deadlocks the calling thread
+				// and strands the device id in g_pendingConnections forever - which silently
+				// dedupes every later click on that device (the "tray icon does nothing"
+				// lockup). Same hazard already fixed for the disconnect and shutdown paths
+				// in c7554f5; these two error paths were missed.
+				AudioPlaybackConnection connectionToClose{ nullptr };
+				{
+					std::lock_guard lock(g_connMutex);
+					g_pendingConnections.erase(deviceId);
+					auto it = g_audioPlaybackConnections.find(deviceId);
+					// Identity check: never tear down a newer connection the user has
+					// already created while this attempt was failing.
+					if (it != g_audioPlaybackConnections.end() && it->second.second == connection)
+					{
+						connectionToClose = it->second.second;
+						g_audioPlaybackConnections.erase(it);
+					}
+				}
+				if (connectionToClose)
 				{
 					try {
-						it->second.second.Close();
+						connectionToClose.Close();
 					} catch (...) {
 						// Log but don't let Close failure mask the original exception
 						LOG_CAUGHT_EXCEPTION();
 					}
-					g_audioPlaybackConnections.erase(it);
 				}
 				throw; // re-throw to let outer catch handle error message display
 			}
@@ -765,17 +839,52 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 
 	if (!openRequested)
 	{
-		std::lock_guard lock(g_connMutex);
-		g_pendingConnections.erase(deviceId);
-		auto it = g_audioPlaybackConnections.find(deviceId);
-		// Only tear down and report the error if the map still holds THIS
-		// connection instance. A stale failure must not close or clobber the
-		// UI state of a connection the user has since created (fast
-		// disconnect -> reconnect race).
-		if (it != g_audioPlaybackConnections.end() && it->second.second == connection)
+		trace::Stage(deviceId, L"TOTAL-to-failure", attemptStart);
+
+		// Close() MUST run with g_connMutex released. A synchronous StateChanged
+		// raised from inside Close() re-enters this file's handler, which locks
+		// g_connMutex - doing it under the lock self-deadlocks and leaves the
+		// device id stuck in g_pendingConnections. See c7554f5 and the note in
+		// the inner catch above.
+		AudioPlaybackConnection connectionToClose{ nullptr };
+		bool reportError = false;
 		{
-			it->second.second.Close();
-			g_audioPlaybackConnections.erase(it);
+			std::lock_guard lock(g_connMutex);
+			g_pendingConnections.erase(deviceId);
+			auto it = g_audioPlaybackConnections.find(deviceId);
+			// Only tear down and report the error if the map still holds THIS
+			// connection instance. A stale failure must not close or clobber the
+			// UI state of a connection the user has since created (fast
+			// disconnect -> reconnect race).
+			if (it != g_audioPlaybackConnections.end() && it->second.second == connection)
+			{
+				connectionToClose = it->second.second;
+				g_audioPlaybackConnections.erase(it);
+				reportError = true;
+			}
+			else if (it == g_audioPlaybackConnections.end() && connection)
+			{
+				// Map entry gone but the connection was created: either the inner
+				// catch already cleaned up (this attempt failed, feedback needed),
+				// or the user / an external source disconnected mid-flight (which
+				// stamps a fresh disconnect time). Only report the error when the
+				// disconnect stamp predates this attempt, so a freshly shown
+				// Disconnected state is never overwritten by a stale error.
+				auto lastDisc = g_lastDisconnectTime.find(deviceId);
+				if (lastDisc == g_lastDisconnectTime.end() || lastDisc->second < attemptStart)
+				{
+					reportError = true;
+				}
+			}
+			// it exists but is not this connection (user disconnected and
+			// reconnected): stale failure, skip silently.
+		}
+		if (connectionToClose)
+		{
+			try { connectionToClose.Close(); } catch (...) { LOG_CAUGHT_EXCEPTION(); }
+		}
+		if (reportError)
+		{
 			// Marshal UI operation to main thread via PostMessage (coroutine may run on WinRT thread-pool)
 			auto p = new UiStatusUpdate{ device, errorMessage, DevicePickerDisplayStatusOptions::ShowRetryButton };
 			if (!PostMessageW(g_hWnd, WM_UI_UPDATE, reinterpret_cast<WPARAM>(p), 0))
@@ -783,27 +892,6 @@ winrt::fire_and_forget ConnectDevice(DevicePicker picker, DeviceInformation devi
 				delete p;
 			}
 		}
-		else if (it == g_audioPlaybackConnections.end() && connection)
-		{
-			// Map entry gone but the connection was created: either the inner
-			// catch already cleaned up (this attempt failed, feedback needed),
-			// or the user / an external source disconnected mid-flight (which
-			// stamps a fresh disconnect time). Only report the error when the
-			// disconnect stamp predates this attempt, so a freshly shown
-			// Disconnected state is never overwritten by a stale error.
-			auto lastDisc = g_lastDisconnectTime.find(deviceId);
-			if (lastDisc == g_lastDisconnectTime.end() || lastDisc->second < attemptStart)
-			{
-				// Marshal UI operation to main thread via PostMessage (coroutine may run on WinRT thread-pool)
-				auto p = new UiStatusUpdate{ device, errorMessage, DevicePickerDisplayStatusOptions::ShowRetryButton };
-				if (!PostMessageW(g_hWnd, WM_UI_UPDATE, reinterpret_cast<WPARAM>(p), 0))
-				{
-					delete p;
-				}
-			}
-		}
-		// it exists but is not this connection (user disconnected and
-		// reconnected): stale failure, skip silently.
 	}
 }
 
@@ -845,7 +933,7 @@ winrt::fire_and_forget ReconnectDeviceTask(std::wstring deviceId)
 {
 	if (g_shuttingDown) co_return;
 	// Delay to allow audio subsystem to release resources before allowing reconnect
-	co_await winrt::resume_after(kReconnectOpenDelay);
+	co_await winrt::resume_after(tunables::ReconnectOpenDelay());
 
 	DeviceInformation device{ nullptr };
 	try

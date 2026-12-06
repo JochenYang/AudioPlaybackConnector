@@ -40,6 +40,8 @@ bool g_reconnect = false;
 std::vector<std::wstring> g_lastDevices;
 
 #include "Util.hpp"
+#include "Tunables.hpp"
+#include "Trace.hpp"
 #include "I18n.hpp"
 #include "SettingsUtil.hpp"
 #include "Direct2DSvg.hpp"
